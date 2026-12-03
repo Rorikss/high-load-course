@@ -53,7 +53,8 @@ class OrderPayer(
         ThreadPoolExecutor.AbortPolicy(),
     )
     private val paymentScope = CoroutineScope(SupervisorJob() + paymentExecutor.asCoroutineDispatcher())
-    private val pendingPayments = Semaphore(Math.addExact(queueCapacity, accountProperties.parallelRequests))
+    private val pendingPaymentCapacity = Math.addExact(queueCapacity, accountProperties.parallelRequests)
+    private val pendingPayments = Semaphore(pendingPaymentCapacity)
 
     @PreDestroy
     fun stop() {
@@ -64,6 +65,12 @@ class OrderPayer(
     init {
         Gauge.builder("payment.executor.queue.size", paymentExecutor) { it.queue.size.toDouble() }
             .description("Number of payment tasks waiting in the executor queue")
+            .tag("service", serviceName)
+            .register(meterRegistry)
+        Gauge.builder("payment.pending", pendingPayments) {
+            (pendingPaymentCapacity - it.availablePermits).toDouble()
+        }
+            .description("Number of payment slots in use, including waiting and running payments")
             .tag("service", serviceName)
             .register(meterRegistry)
     }
