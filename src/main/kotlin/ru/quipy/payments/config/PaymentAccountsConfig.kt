@@ -4,9 +4,16 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
+import io.netty.channel.ChannelOption
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.http.client.reactive.ReactorClientHttpConnector
+import org.springframework.web.reactive.function.client.WebClient
+import reactor.netty.resources.ConnectionProvider
+import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
@@ -16,6 +23,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.Executors
 
 
 @Configuration
@@ -70,22 +78,45 @@ class PaymentAccountsConfig {
         return accounts.single()
     }
 
+    @Bean(destroyMethod = "dispose")
+    fun paymentConnections(accounts: List<PaymentAccountProperties>): ConnectionProvider =
+        ConnectionProvider.builder("payments")
+            .maxConnections(accounts.sumOf { it.parallelRequests })
+            .build()
+
+    @Bean(destroyMethod = "close")
+    fun paymentDispatchExecutor(
+        @Value("\${payment.dispatch.threads:1}") threads: Int,
+    ): ExecutorCoroutineDispatcher =
+        Executors.newFixedThreadPool(threads, NamedThreadFactory("payment-dispatch")).asCoroutineDispatcher()
+
     @Bean
     fun accountAdapters(
         accounts: List<PaymentAccountProperties>,
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         meterRegistry: MeterRegistry,
+        paymentConnections: ConnectionProvider,
+        paymentDispatchExecutor: ExecutorCoroutineDispatcher,
     ): List<PaymentExternalSystemAdapter> {
+        val httpClient = reactor.netty.http.client.HttpClient.create(paymentConnections)
+            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10_000)
+            .disableRetry(true)
+        val client = WebClient.builder()
+            .baseUrl("http://$paymentProviderHostPort")
+            .clientConnector(ReactorClientHttpConnector(httpClient))
+            .build()
+
         return accounts.map {
             PaymentExternalSystemAdapterImpl(
                 it,
                 paymentService,
-                paymentProviderHostPort,
+                client,
                 token,
                 meterRegistry,
                 admissionP99Window,
                 maxRetries,
                 attemptTimeout,
+                paymentDispatchExecutor,
             )
         }
     }
