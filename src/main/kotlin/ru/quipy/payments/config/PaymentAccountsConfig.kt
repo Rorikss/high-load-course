@@ -12,6 +12,8 @@ import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.http.client.reactive.ReactorClientHttpConnector
 import org.springframework.web.reactive.function.client.WebClient
+import reactor.netty.http.HttpProtocol
+import reactor.netty.http.client.Http2AllocationStrategy
 import reactor.netty.resources.ConnectionProvider
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
@@ -54,6 +56,9 @@ class PaymentAccountsConfig {
     @Value("\${payment.attempt-timeout:1500ms}")
     lateinit var attemptTimeout: Duration
 
+    @Value("\${payment.provider.h2c:false}")
+    var providerH2c: Boolean = false
+
     @Bean
     fun accounts(): List<PaymentAccountProperties> {
         val request = HttpRequest.newBuilder()
@@ -79,10 +84,22 @@ class PaymentAccountsConfig {
     }
 
     @Bean(destroyMethod = "dispose")
-    fun paymentConnections(accounts: List<PaymentAccountProperties>): ConnectionProvider =
-        ConnectionProvider.builder("payments")
-            .maxConnections(accounts.sumOf { it.parallelRequests })
-            .build()
+    fun paymentConnections(accounts: List<PaymentAccountProperties>): ConnectionProvider {
+        val parallelPayments = accounts.sumOf { it.parallelRequests }
+        val pool = ConnectionProvider.builder("payments")
+        if (providerH2c) {
+            val connections = minOf(parallelPayments, 8)
+            val streamsPerConnection = (parallelPayments - 1) / connections + 1
+            pool.maxConnections(connections)
+            pool.allocationStrategy(Http2AllocationStrategy.builder()
+                .maxConnections(connections)
+                .maxConcurrentStreams(streamsPerConnection.toLong())
+                .build())
+        } else {
+            pool.maxConnections(parallelPayments)
+        }
+        return pool.build()
+    }
 
     @Bean(destroyMethod = "close")
     fun paymentDispatchExecutor(
@@ -99,6 +116,7 @@ class PaymentAccountsConfig {
         paymentDispatchExecutor: ExecutorCoroutineDispatcher,
     ): List<PaymentExternalSystemAdapter> {
         val httpClient = reactor.netty.http.client.HttpClient.create(paymentConnections)
+            .protocol(if (providerH2c) HttpProtocol.H2C else HttpProtocol.HTTP11)
             .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10_000)
             .disableRetry(true)
         val client = WebClient.builder()

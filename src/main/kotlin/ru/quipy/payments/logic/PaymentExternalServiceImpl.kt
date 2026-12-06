@@ -52,6 +52,7 @@ class PaymentExternalSystemAdapterImpl(
 
     companion object {
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
+        private val responseOrderLogger = LoggerFactory.getLogger("lab9.payment.ack")
 
         val mapper = ObjectMapper().registerKotlinModule()
     }
@@ -87,8 +88,8 @@ class PaymentExternalSystemAdapterImpl(
     private val totalDeadlineMissedTimer = totalDurationTimer(meterRegistry, "deadline_missed")
 
     init {
-        Gauge.builder("payment.external.timeout.seconds", this) { it.calculateAttemptTimeout().toMillis() / 1000.0 }
-            .description("Adaptive timeout budget of one HTTP attempt before the deadline cap")
+        Gauge.builder("payment.external.timeout.seconds", this) { it.attemptTimeout.toMillis() / 1000.0 }
+            .description("Configured timeout budget of one HTTP attempt before the deadline cap")
             .tags("service", serviceName, "account", accountName)
             .register(meterRegistry)
     }
@@ -103,10 +104,14 @@ class PaymentExternalSystemAdapterImpl(
         limiter.releaseReservation()
     }
 
-    override suspend fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+    override suspend fun performPaymentAsync(
+        paymentId: UUID,
+        transactionId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+    ) {
         logger.warn("[$accountName] Submitting payment request for payment $paymentId")
-
-        val transactionId = UUID.randomUUID()
 
         var totalDurationRecorded = false
 
@@ -118,11 +123,6 @@ class PaymentExternalSystemAdapterImpl(
         }
 
         try {
-            val submittedAt = now()
-            paymentESService.update(paymentId) {
-                it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
-            }
-
             val retry = Retry.of("payment-$accountName", RetryConfig.custom<ExternalSysResponse?>()
                 .maxAttempts(Math.addExact(maxRetries, 1))
                 .waitDuration(Duration.ZERO)
@@ -202,7 +202,6 @@ class PaymentExternalSystemAdapterImpl(
         deadline: Long,
         onSubmitted: () -> Unit,
     ): Pair<Int, String>? = suspendCancellableCoroutine { continuation ->
-        val attemptBudget = calculateAttemptTimeout()
         val limiterStartedAt = now()
         val dispatch = Runnable {
             if (!continuation.isActive) return@Runnable
@@ -232,11 +231,14 @@ class PaymentExternalSystemAdapterImpl(
                         return@Runnable
                     }
                     limiterAdmittedWaitTimer.record(limiterWait)
-                    val timeoutMillis = minOf(attemptBudget.toMillis(), deadline - now())
+                    val timeoutMillis = minOf(attemptTimeout.toMillis(), deadline - now())
                     if (timeoutMillis <= 0) throw SocketTimeoutException("Payment deadline exceeded before submission")
                     onSubmitted()
 
                     logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
+                    if ((paymentId.hashCode() and 127) == 0) {
+                        responseOrderLogger.info("Payment sending: id={} sendingAtMs={}", paymentId, now())
+                    }
                     val externalStartedAt = System.nanoTime()
                     val request = paymentRequest(paymentId, transactionId, amount, timeoutMillis)
                         .doFinally {
@@ -314,22 +316,6 @@ class PaymentExternalSystemAdapterImpl(
             ?: return fallback
 
         return Duration.ofMillis(ceil(p99Millis).toLong())
-    }
-
-    private fun calculateAttemptTimeout(): Duration {
-        if (externalCallTimer.count() < 100) return attemptTimeout
-
-        val p85Millis = externalCallTimer.takeSnapshot()
-            .percentileValues()
-            .firstOrNull { it.percentile() == 0.85 }
-            ?.value(TimeUnit.MILLISECONDS)
-            ?.takeIf { it.isFinite() && it > 0.0 }
-            ?: return attemptTimeout
-
-        val lowerBound = minOf(attemptTimeout, requestAverageProcessingTime)
-        val upperBound = maxOf(attemptTimeout, requestAverageProcessingTime.multipliedBy(2))
-        return Duration.ofMillis(ceil(p85Millis * 1.5).toLong())
-            .coerceIn(lowerBound, upperBound)
     }
 
     private fun admissionCounter(meterRegistry: MeterRegistry, result: String): Counter =

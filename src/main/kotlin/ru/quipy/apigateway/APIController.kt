@@ -10,6 +10,10 @@ import ru.quipy.common.utils.TokenBucketRateLimiter
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
 import jakarta.annotation.PostConstruct
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
+import org.eclipse.jetty.ee10.servlet.ServletContextRequest
+import org.eclipse.jetty.server.Request
 import ru.quipy.orders.repository.OrderRepository
 import ru.quipy.payments.logic.OrderPayer
 import ru.quipy.payments.logic.PaymentAccountProperties
@@ -90,7 +94,12 @@ class APIController {
     }
 
     @PostMapping("/orders/{orderId}/payment")
-    fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): ResponseEntity<Any> {
+    fun payOrder(
+        @PathVariable orderId: UUID,
+        @RequestParam deadline: Long,
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+    ): ResponseEntity<PaymentSubmissionDto> {
         val receivedAt = System.currentTimeMillis()
         val paymentId = UUID.randomUUID()
         val order = orderRepository.findById(orderId) ?: throw IllegalArgumentException("No such order $orderId")
@@ -99,16 +108,39 @@ class APIController {
                 ceil(1000.0 / accountProperties.rateLimitPerSec).toInt()
             )
         }
-        val createdAt = try {
-            orderPayer.processPayment(orderId, order.price, paymentId, deadline, receivedAt)
+        val jettyRequest = ServletContextRequest.getServletContextRequest(request)
+        val payment = try {
+            orderPayer.reservePayment(orderId, order.price, paymentId, deadline, receivedAt)
         } catch (e: RejectedExecutionException) {
             throw TooManyRequestsException(
                 ceil(1000.0 / accountProperties.rateLimitPerSec).toInt()
             )
         }
 
-        orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
-        return ResponseEntity.ok(PaymentSubmissionDto(createdAt, paymentId))
+        try {
+            Request.addCompletionListener(jettyRequest) { failure ->
+                if (failure != null || response.status != HttpServletResponse.SC_OK) {
+                    payment.cancel()
+                    return@addCompletionListener
+                }
+
+                try {
+                    orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
+                    if ((paymentId.hashCode() and 127) == 0) {
+                        logger.info("Payment response completed: id={} receivedAtMs={} completedAtMs={}",
+                            paymentId, receivedAt, System.currentTimeMillis())
+                    }
+                    payment.start()
+                } catch (e: Exception) {
+                    payment.cancel()
+                    logger.error("Could not start payment after sending its response", e)
+                }
+            }
+        } catch (e: RuntimeException) {
+            payment.cancel()
+            throw e
+        }
+        return ResponseEntity.ok(PaymentSubmissionDto(receivedAt, paymentId))
     }
 
     class PaymentSubmissionDto(
