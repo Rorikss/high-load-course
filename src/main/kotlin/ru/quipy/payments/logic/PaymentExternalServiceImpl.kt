@@ -52,7 +52,6 @@ class PaymentExternalSystemAdapterImpl(
 
     companion object {
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
-        private val responseOrderLogger = LoggerFactory.getLogger("lab9.payment.ack")
 
         val mapper = ObjectMapper().registerKotlinModule()
     }
@@ -236,9 +235,6 @@ class PaymentExternalSystemAdapterImpl(
                     onSubmitted()
 
                     logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
-                    if ((paymentId.hashCode() and 127) == 0) {
-                        responseOrderLogger.info("Payment sending: id={} sendingAtMs={}", paymentId, now())
-                    }
                     val externalStartedAt = System.nanoTime()
                     val request = paymentRequest(paymentId, transactionId, amount, timeoutMillis)
                         .doFinally {

@@ -126,10 +126,6 @@ class APIController {
 
                 try {
                     orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
-                    if ((paymentId.hashCode() and 127) == 0) {
-                        logger.info("Payment response completed: id={} receivedAtMs={} completedAtMs={}",
-                            paymentId, receivedAt, System.currentTimeMillis())
-                    }
                     payment.start()
                 } catch (e: Exception) {
                     payment.cancel()
