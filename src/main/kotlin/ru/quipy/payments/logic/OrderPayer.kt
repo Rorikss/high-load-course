@@ -5,6 +5,8 @@ import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
 import jakarta.annotation.PreDestroy
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -18,6 +20,7 @@ import org.springframework.stereotype.Service
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.api.PaymentSubmittedEvent
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.LinkedBlockingQueue
@@ -87,7 +90,7 @@ class OrderPayer(
         .serviceLevelObjectives(*durationBuckets())
         .register(meterRegistry)
 
-    fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long, receivedAt: Long): Long {
+    fun reservePayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long, receivedAt: Long): Job {
         val paymentAccount = paymentAccounts.single()
         if (!pendingPayments.tryAcquire()) {
             throw RejectedExecutionException("Payment queue is full")
@@ -97,20 +100,34 @@ class OrderPayer(
             throw RejectedExecutionException("Payment cannot be completed before deadline")
         }
 
-        paymentScope.launch {
-            queueWaitTimer.record(Duration.ofMillis(System.currentTimeMillis() - receivedAt))
+        val payment = paymentScope.launch(start = CoroutineStart.LAZY) {
+            val submittedAt = System.currentTimeMillis()
+            val spentInQueue = Duration.ofMillis(submittedAt - receivedAt)
+            queueWaitTimer.record(spentInQueue)
 
-            val createdEvent = paymentESService.create {
-                it.create(paymentId, orderId, amount)
+            val transactionId = UUID.randomUUID()
+            paymentESService.create { state ->
+                listOf(
+                    state.create(paymentId, orderId, amount),
+                    PaymentSubmittedEvent(
+                        paymentId = paymentId,
+                        success = true,
+                        orderId = orderId,
+                        transactionId = transactionId,
+                        startedAt = submittedAt,
+                        spentInQueueDuration = spentInQueue,
+                    ),
+                )
             }
-            logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
+            logger.trace("Payment $paymentId for order $orderId created.")
 
-            paymentService.submitPaymentRequest(paymentId, amount, receivedAt, deadline)
-        }.invokeOnCompletion {
+            paymentService.submitPaymentRequest(paymentId, transactionId, amount, receivedAt, deadline)
+        }
+        payment.invokeOnCompletion {
             paymentAccount.releaseReservation()
             pendingPayments.release()
         }
-        return receivedAt
+        return payment
     }
 
     private fun durationBuckets(): Array<Duration> = arrayOf(
