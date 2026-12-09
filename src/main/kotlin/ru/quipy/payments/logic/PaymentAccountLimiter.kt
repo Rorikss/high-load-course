@@ -1,11 +1,11 @@
 package ru.quipy.payments.logic
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import ru.quipy.common.utils.OngoingWindow
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import java.time.Duration
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.ceil
 
 class PaymentAccountLimiter(
@@ -17,7 +17,7 @@ class PaymentAccountLimiter(
     private val rateWindow = Duration.ofSeconds(1)
     private val rateLimiter = SlidingWindowRateLimiter(rateLimitPerSec.toLong(), rateWindow,)
     private val pendingRequests = AtomicInteger()
-    private val dispatchLock = ReentrantLock(true)
+    private val dispatchLock = Mutex()
 
 
     fun tryReserve(deadline: Long, processingBudget: Duration, executorParallelism: Int): Boolean {
@@ -42,27 +42,31 @@ class PaymentAccountLimiter(
         check(pendingRequests.decrementAndGet() >= 0) { "Payment reservation counter became negative" }
     }
 
-    fun acquire(deadline: Long, processingBudget: Duration = averageProcessingTime): Boolean {
+    suspend fun acquire(deadline: Long, processingBudget: Duration = averageProcessingTime): Boolean {
         val latestStart = deadline - processingBudget.toMillis()
+        if (System.currentTimeMillis() >= latestStart) return false
 
-        val remaining = latestStart - System.currentTimeMillis()
-        if (remaining <= 0 || !ongoingWindow.tryAcquire(remaining)) return false
-
-        var acquired = false
-        try {
-            val lockWaitMillis = latestStart - System.currentTimeMillis()
-            if (lockWaitMillis <= 0 || !dispatchLock.tryLock(lockWaitMillis, TimeUnit.MILLISECONDS)) {
-                return false
-            }
+        if (ongoingWindow.tryAcquire(0)) {
+            var acquired = false
             try {
-                if (!rateLimiter.tickBlocking(latestStart)) return false
-                acquired = System.currentTimeMillis() < latestStart
-                return acquired
+                acquired = rateLimiter.tick() && System.currentTimeMillis() < latestStart
+                if (acquired) return true
             } finally {
-                dispatchLock.unlock()
+                if (!acquired) ongoingWindow.release()
             }
-        } finally {
-            if (!acquired) ongoingWindow.release()
+        }
+
+        return dispatchLock.withLock {
+            val remaining = latestStart - System.currentTimeMillis()
+            if (remaining <= 0 || !ongoingWindow.tryAcquire(remaining)) return@withLock false
+
+            var acquired = false
+            try {
+                acquired = rateLimiter.tickBlocking(latestStart) && System.currentTimeMillis() < latestStart
+                acquired
+            } finally {
+                if (!acquired) ongoingWindow.release()
+            }
         }
     }
 
