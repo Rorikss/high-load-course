@@ -30,8 +30,8 @@ class PaymentAccountLimiter(
             val waitingMillis = maxOf(rateWaitMillis.toDouble(), (pending + 1) / throughputPerMillis - processingMillis)
             val waitingSafetyMarginMillis = if (pending >= effectiveParallelism) 1.0 / throughputPerMillis else 0.0
             val estimatedFinish = System.currentTimeMillis() +
-                ceil(waitingMillis + waitingSafetyMarginMillis).toLong() +
-                processingBudget.toMillis()
+                    ceil(waitingMillis + waitingSafetyMarginMillis).toLong() +
+                    processingBudget.toMillis()
 
             if (estimatedFinish >= deadline) return false
             if (pendingRequests.compareAndSet(pending, pending + 1)) return true
