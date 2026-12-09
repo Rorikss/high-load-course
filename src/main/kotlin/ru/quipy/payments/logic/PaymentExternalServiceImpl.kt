@@ -17,6 +17,7 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
@@ -88,7 +89,9 @@ class PaymentExternalSystemAdapterImpl(
     private val totalDeadlineMissedTimer = totalDurationTimer(meterRegistry, "deadline_missed")
 
     private val client = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE))
         .callTimeout(attemptTimeout)
+        .readTimeout(Duration.ZERO)
         .retryOnConnectionFailure(false)
         .dispatcher(Dispatcher().apply {
             maxRequests = parallelRequests
@@ -272,17 +275,17 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     private fun calculateAttemptTimeout(): Duration {
-        if (externalCallTimer.count() < 100) return attemptTimeout
+        val lowerBound = processingBudget()
+        val upperBound = maxOf(attemptTimeout, requestAverageProcessingTime.multipliedBy(2), lowerBound)
+        if (lowerBound == upperBound || externalCallTimer.count() < 100) return upperBound
 
         val p85Millis = externalCallTimer.takeSnapshot()
             .percentileValues()
             .firstOrNull { it.percentile() == 0.85 }
             ?.value(TimeUnit.MILLISECONDS)
             ?.takeIf { it.isFinite() && it > 0.0 }
-            ?: return attemptTimeout
+            ?: return upperBound
 
-        val lowerBound = minOf(attemptTimeout, requestAverageProcessingTime)
-        val upperBound = maxOf(attemptTimeout, requestAverageProcessingTime.multipliedBy(2))
         return Duration.ofMillis(ceil(p85Millis * 1.5).toLong())
             .coerceIn(lowerBound, upperBound)
     }
