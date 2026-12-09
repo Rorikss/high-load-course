@@ -142,7 +142,7 @@ class PaymentExternalSystemAdapterImpl(
                 .retryOnException { it is InterruptedIOException && now() + processingBudget().toMillis() < deadline }
                 .retryOnResult { response ->
                     response != null && !response.result && response.message == "Temporary error" &&
-                        now() + processingBudget().toMillis() < deadline
+                            now() + processingBudget().toMillis() < deadline
                 }
                 .build())
             var attempt = 0
