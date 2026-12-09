@@ -277,17 +277,19 @@ class PaymentExternalSystemAdapterImpl(
     private fun calculateAttemptTimeout(): Duration {
         val lowerBound = processingBudget()
         val upperBound = maxOf(attemptTimeout, requestAverageProcessingTime.multipliedBy(2), lowerBound)
-        if (lowerBound == upperBound || externalCallTimer.count() < 100) return upperBound
+        val fallbackTimeout = upperBound.plus(upperBound.dividedBy(10))
+        if (lowerBound == upperBound || externalCallTimer.count() < 100) return fallbackTimeout
 
         val p85Millis = externalCallTimer.takeSnapshot()
             .percentileValues()
             .firstOrNull { it.percentile() == 0.85 }
             ?.value(TimeUnit.MILLISECONDS)
             ?.takeIf { it.isFinite() && it > 0.0 }
-            ?: return upperBound
+            ?: return fallbackTimeout
 
         return Duration.ofMillis(ceil(p85Millis * 1.5).toLong())
             .coerceIn(lowerBound, upperBound)
+            .let { it.plus(it.dividedBy(10)) }
     }
 
     private fun admissionCounter(meterRegistry: MeterRegistry, result: String): Counter =
